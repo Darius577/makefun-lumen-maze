@@ -1,66 +1,196 @@
-// Takes the entry's screenshots: serves game/ locally, loads each staged scene
-// (?shot=start|play|end&seed=…) in headless Chrome and captures 1280x480 JPEGs.
-// Run: node shots.mjs
-// Needs a Chrome binary: CHROME_PATH, else /home/hatch/workspace/.tmp/chrome-test/chrome-linux64/chrome,
-// else the playwright chromium in ~/.cache/ms-playwright.
-// The screenshots are real renders of the game's own code: the game stages a
-// deterministic scene from the URL (?shot=…&seed=…) and the browser draws it.
-import { spawn, execFileSync } from 'node:child_process';
+// Takes the three Lumen Maze screenshots with headless Chrome over CDP:
+// serves game/ locally, opens each ?shot= scene at exactly 1280x480, waits
+// for window.__shotReady, and saves a JPEG under 256 KiB.
+//   node shots.mjs
+import { createReadStream, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync } from 'node:fs';
-import { join, dirname, extname } from 'node:path';
+import { spawn } from 'node:child_process';
+import { extname, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium } from 'playwright-core';
 
-const here = dirname(fileURLToPath(import.meta.url));
-const shots = JSON.parse(readFileSync(join(here, 'shots.json'), 'utf8'));
-const gameDir = join(here, 'game');
-const outDir = join(here, 'screenshots');
-mkdirSync(outDir, { recursive: true });
+const here = fileURLToPath(new URL('.', import.meta.url));
+const CHROME = '/home/hatch/workspace/.tmp/chrome-test/chrome-linux64/chrome';
+const PORT = 8899;
+const DEBUG_PORT = 9222;
+const WIDTH = 1280;
+const HEIGHT = 480;
+const MAX_BYTES = 262144;
+const SHOTS = (await import('./shots.json', { with: { type: 'json' } })).default;
 
-const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
-const server = createServer((req, res) => {
-  const url = new URL(req.url, 'http://localhost');
-  let path = url.pathname === '/' ? '/index.html' : decodeURIComponent(url.pathname);
-  const file = join(gameDir, path);
-  if (!file.startsWith(gameDir) || !existsSync(file)) { res.writeHead(404); res.end(); return; }
-  res.writeHead(200, { 'content-type': MIME[extname(file)] || 'application/octet-stream' });
-  res.end(readFileSync(file));
-});
-await new Promise((r) => server.listen(0, '127.0.0.1', r));
-const port = server.address().port;
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+};
 
-function findChrome() {
-  if (process.env.CHROME_PATH && existsSync(process.env.CHROME_PATH)) return process.env.CHROME_PATH;
-  const cands = ['/home/hatch/workspace/.tmp/chrome-test/chrome-linux64/chrome'];
-  const pw = join(process.env.HOME || '', '.cache/ms-playwright');
-  if (existsSync(pw)) {
-    for (const d of readdirSync(pw)) {
-      const p = join(pw, d, 'chrome-linux/chrome');
-      if (existsSync(p)) cands.push(p);
-    }
+const gameRoot = resolve(join(here, 'game'));
+const server = createServer((request, response) => {
+  const url = new URL(request.url ?? '/', 'http://localhost');
+  let pathname;
+  try {
+    pathname = decodeURIComponent(url.pathname);
+  } catch {
+    response.writeHead(400).end('bad request');
+    return;
   }
-  return cands.find((p) => existsSync(p));
-}
-const exe = findChrome();
-if (!exe) {
-  console.error('No Chrome binary found. Set CHROME_PATH or place one at /home/hatch/workspace/.tmp/chrome-test/chrome-linux64/chrome.');
-  process.exit(1);
-}
-console.log('Chrome:', exe);
+  if (pathname.endsWith('/')) pathname += 'index.html';
+  const file = resolve(join(gameRoot, normalize(pathname)));
+  if (file !== gameRoot && !file.startsWith(gameRoot + sep)) {
+    response.writeHead(403).end('forbidden');
+    return;
+  }
+  let size;
+  try {
+    const stats = statSync(file);
+    if (!stats.isFile()) throw new Error('not a file');
+    size = stats.size;
+  } catch {
+    response.writeHead(404).end('not found');
+    return;
+  }
+  response.writeHead(200, {
+    'content-type': MIME[extname(file).toLowerCase()] ?? 'application/octet-stream',
+    'content-length': size,
+    'cache-control': 'no-store',
+  });
+  createReadStream(file).pipe(response);
+});
 
-const browser = await chromium.launch({ executablePath: exe, args: ['--no-sandbox', '--disable-gpu'] });
-for (const s of shots) {
-  const page = await browser.newPage({ viewport: { width: 1280, height: 480 } });
-  page.on('console', (m) => { if (m.type() === 'error') console.log('  console error:', m.text().slice(0, 200)); });
-  page.on('pageerror', (e) => console.log('  page error:', String(e).slice(0, 200)));
-  await page.goto(`http://127.0.0.1:${port}/${s.query}`, { waitUntil: 'load' });
-  await page.waitForTimeout(900);
-  const buf = await page.screenshot({ type: 'jpeg', quality: 82 });
-  writeFileSync(join(outDir, s.name), buf);
-  console.log('shot', s.name, (buf.length / 1024).toFixed(1) + ' KiB');
-  await page.close();
+await new Promise((resolveListen) => server.listen(PORT, '127.0.0.1', resolveListen));
+console.log(`serving game/ on http://127.0.0.1:${PORT}`);
+
+const chrome = spawn(CHROME, [
+  '--headless=new',
+  `--remote-debugging-port=${DEBUG_PORT}`,
+  '--no-sandbox',
+  '--disable-gpu',
+  '--hide-scrollbars',
+  '--force-device-scale-factor=1',
+  '--user-data-dir=/tmp/lumen-shots-profile',
+  'about:blank',
+], { stdio: 'ignore' });
+
+async function waitForDebugger() {
+  const deadline = Date.now() + 20000;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/version`);
+      if (res.ok) return;
+    } catch {
+      // Not up yet.
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  throw new Error('Chrome DevTools did not come up');
 }
-await browser.close();
-server.close();
-console.log('done.');
+
+class Cdp {
+  constructor(url) {
+    this.ws = new WebSocket(url);
+    this.nextId = 1;
+    this.pending = new Map();
+    this.events = [];
+    this.ws.onmessage = (message) => {
+      const data = JSON.parse(message.data);
+      if (data.id !== undefined && this.pending.has(data.id)) {
+        const { resolve, reject } = this.pending.get(data.id);
+        this.pending.delete(data.id);
+        if (data.error) reject(new Error(`${data.error.message} (code ${data.error.code})`));
+        else resolve(data.result);
+      } else if (data.method) {
+        this.events.push(data);
+      }
+    };
+  }
+
+  ready() {
+    return new Promise((resolve, reject) => {
+      this.ws.onopen = resolve;
+      this.ws.onerror = reject;
+    });
+  }
+
+  send(method, params = {}) {
+    const id = this.nextId;
+    this.nextId += 1;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async evaluate(expression) {
+    const result = await this.send('Runtime.evaluate', { expression, returnByValue: true });
+    if (result.exceptionDetails) throw new Error(`page exception: ${JSON.stringify(result.exceptionDetails)}`);
+    return result.result?.value;
+  }
+
+  close() {
+    this.ws.close();
+  }
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function captureShot(cdp, query, name) {
+  const url = `http://127.0.0.1:${PORT}/${query}`;
+  await cdp.send('Page.navigate', { url });
+  const deadline = Date.now() + 30000;
+  let ready = false;
+  while (Date.now() < deadline) {
+    await sleep(200);
+    try {
+      ready = await cdp.evaluate('window.__shotReady === true');
+    } catch {
+      ready = false;
+    }
+    if (ready) break;
+  }
+  if (!ready) throw new Error(`${name}: __shotReady never became true at ${url}`);
+  const errors = cdp.events.filter(
+    (e) => e.method === 'Runtime.exceptionThrown' || (e.method === 'Runtime.consoleAPICalled' && e.params?.type === 'error'),
+  );
+  if (errors.length > 0) throw new Error(`${name}: page errors: ${JSON.stringify(errors).slice(0, 500)}`);
+  let quality = 85;
+  for (;;) {
+    const shot = await cdp.send('Page.captureScreenshot', { format: 'jpeg', quality });
+    const bytes = Buffer.from(shot.data, 'base64');
+    if (bytes.length <= MAX_BYTES || quality <= 50) {
+      const path = join(here, 'screenshots', name);
+      writeFileSync(path, bytes);
+      console.log(`${name}: ${bytes.length} bytes (quality ${quality})`);
+      return bytes.length;
+    }
+    quality -= 10;
+  }
+}
+
+let exitCode = 0;
+try {
+  await waitForDebugger();
+  const targets = await (await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/list`)).json();
+  const page = targets.find((t) => t.type === 'page');
+  if (!page) throw new Error('no page target found');
+  const cdp = new Cdp(page.webSocketDebuggerUrl);
+  await cdp.ready();
+  await cdp.send('Page.enable');
+  await cdp.send('Runtime.enable');
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width: WIDTH, height: HEIGHT, deviceScaleFactor: 1, mobile: false });
+  for (const shot of SHOTS) {
+    await captureShot(cdp, shot.query, shot.name);
+  }
+  cdp.close();
+} catch (err) {
+  console.error(`shots.mjs failed: ${err.message}`);
+  exitCode = 1;
+} finally {
+  chrome.kill('SIGKILL');
+  server.close();
+}
+process.exit(exitCode);

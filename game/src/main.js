@@ -1,302 +1,268 @@
-// Lumen Maze — a lantern-lit labyrinth.
-// Keyboard (arrows / WASD), mouse click-to-move (BFS path, auto-walked), and an
-// on-screen directional pad. A run is timed and counted; exploration is the share
-// of the maze visited, shown live and on the minimap that fills as you go.
-// Three embers hide in dead ends: finding them is the explorer's game.
-// ?seed=N fixes the maze. ?shot=start|play|end&seed=N stages a deterministic
-// scene for screenshots (same seed, same maze, same picture every time).
-import { generateMaze, solve, deadEndsReachable, step, DIRS, distanceField } from './maze.js';
-import { hashSeed } from './rng.js';
-import { drawBoard, drawMinimap } from './render.js';
-import { sfx, setMuted, isMuted } from './audio.js';
+// Boot and the one loop: the maze is drawn every frame, the header clock
+// ticks while a run is live, and the auto-walk queue advances one cell at a
+// time. The game moves between three screens: title, play and win.
+//
+// ?seed=N fixes the maze. ?shot=start|play|end (with &seed=N) stages that
+// scene instead of running the loop, paints it twice and sets
+// window.__shotReady for a screenshot.
+import {
+  DIFFICULTIES,
+  EVENT_BUMP,
+  EVENT_EMBER,
+  EVENT_WIN,
+  createGame,
+  createMaze,
+  difficultyById,
+  elapsedMs,
+  exploredPercent,
+  starsFor,
+  step,
+} from './maze.js';
+import { seedFrom } from './rng.js';
+import { createRenderer } from './render.js';
+import { ACTION_CONFIRM, ACTION_MUTE, ACTION_NEW, ACTION_REPLAY, createInput } from './input.js';
+import { createAudio } from './audio.js';
+import { SHOT_NOW_MS, stageShot } from './shots.js';
 
-const $ = (id) => document.getElementById(id);
-const params = new URLSearchParams(location.search);
-const SHOT = params.get('shot'); // null in normal play
+/** Milliseconds between auto-walk steps on a click-to-move path. */
+const WALK_MS = 110;
 
-const DIFFS = {
-  apprentice: { cols: 15, rows: 15, label: 'Apprentice · 15×15' },
-  adept: { cols: 21, rows: 21, label: 'Adept · 21×21' },
-  master: { cols: 31, rows: 31, label: 'Master · 31×31' },
-};
+const params = new URLSearchParams(window.location.search);
+const shot = params.get('shot');
+const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
+const seed = Number.isInteger(seedParam) ? seedParam : seedFrom(`${Date.now()}-${Math.random()}`);
+const diffParam = params.get('diff') ?? 'easy';
 
-const state = {
-  diff: 'adept',
-  seed: 0,
-  maze: null,
-  player: { x: 0, y: 0 },
-  start: { x: 0, y: 0 },
-  exit: { x: 0, y: 0 },
-  visited: new Set(),
-  embers: [],
-  embersGot: 0,
-  moves: 0,
-  startedAt: null,
-  elapsed: 0,
-  won: false,
-  best: null, // { ms, moves } from localStorage, per difficulty
-  pulse: 0,
-  autoPath: [], // directions queued by click-to-move
-  autoTimer: null,
-};
+const canvas = document.getElementById('board');
+const minimap = document.getElementById('minimap');
+const status = document.getElementById('status');
+const clockEl = document.getElementById('clock');
+const movesEl = document.getElementById('moves');
+const exploredEl = document.getElementById('explored');
+const embersEl = document.getElementById('embers');
+const bestEl = document.getElementById('best');
+const titleCard = document.getElementById('title-card');
+const winCard = document.getElementById('win-card');
+const muteButton = document.getElementById('mute');
+const newButton = document.getElementById('new-maze');
+const replayButton = document.getElementById('replay');
+const startButton = document.getElementById('start');
+const againButton = document.getElementById('again');
 
-const board = $('board');
-const bctx = board.getContext('2d');
-const mini = $('minimap');
-const mctx = mini.getContext('2d');
+const audio = createAudio();
+const renderer = createRenderer(canvas, minimap);
 
-function fmt(ms) {
-  const s = Math.floor(ms / 1000);
-  const m = Math.floor(s / 60);
-  return String(m).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+function bestKey(diffId) {
+  return `lumen-maze-best-${diffId}`;
 }
 
-function loadBest() {
+function readBest(diffId) {
   try {
-    state.best = JSON.parse(localStorage.getItem('lumen-maze-best-' + state.diff) || 'null');
-  } catch { state.best = null; }
+    const value = Number.parseInt(window.localStorage.getItem(bestKey(diffId)) ?? '', 10);
+    return Number.isFinite(value) && value > 0 ? value : null;
+  } catch {
+    return null;
+  }
 }
-function saveBest() {
+
+function saveBest(diffId, ms) {
   try {
-    localStorage.setItem('lumen-maze-best-' + state.diff, JSON.stringify(state.best));
-  } catch { /* private mode: best time just lives for the session */ }
-}
-
-function newMaze(seed) {
-  const d = DIFFS[state.diff];
-  state.seed = seed ?? Math.floor(Math.random() * 0xffffffff);
-  state.maze = generateMaze(d.cols, d.rows, state.seed);
-  state.start = { x: 0, y: 0 };
-  state.exit = { x: d.cols - 1, y: d.rows - 1 };
-  state.player = { ...state.start };
-  state.visited = new Set(['0,0']);
-  state.moves = 0;
-  state.elapsed = 0;
-  state.startedAt = null;
-  state.won = false;
-  state.autoPath = [];
-  stopAuto();
-  // Three embers in far dead ends (farthest from the exit, so they reward detours),
-  // each reachable without passing through the exit, so all can be found pre-win.
-  const dist = distanceField(state.maze, state.exit.x, state.exit.y);
-  const ends = deadEndsReachable(state.maze, 0, 0, state.exit.x, state.exit.y)
-    .sort((a, b) => dist[b.x][b.y] - dist[a.x][a.y]);
-  state.embers = ends.slice(0, 3).map((e) => ({ ...e, taken: false }));
-  state.embersGot = 0;
-  loadBest();
-  $('win').hidden = true;
-  $('seedline').textContent = 'Seed ' + state.seed + ' · ' + d.label;
-  updateHud();
-  draw();
-}
-
-function exploredPct() {
-  return Math.round((state.visited.size / (state.maze.cols * state.maze.rows)) * 100);
-}
-
-function updateHud() {
-  $('time').textContent = fmt(state.elapsed);
-  $('moves').textContent = String(state.moves);
-  $('explore').textContent = exploredPct() + '%';
-  $('embers').textContent = state.embersGot + ' / ' + state.embers.length;
-  $('best').textContent = state.best ? fmt(state.best.ms) : '—';
-  $('diff').value = state.diff;
-}
-
-function markVisited() {
-  state.visited.add(state.player.x + ',' + state.player.y);
-  const ember = state.embers.find((e) => !e.taken && e.x === state.player.x && e.y === state.player.y);
-  if (ember) {
-    ember.taken = true;
-    state.embersGot++;
-    sfx.ember();
+    window.localStorage.setItem(bestKey(diffId), String(ms));
+  } catch {
+    // Storage can be off (private windows): the best time then lasts this visit only.
   }
-  if (state.player.x === state.exit.x && state.player.y === state.exit.y) win();
 }
 
-function move(dir) {
-  if (state.won) return;
-  if (state.startedAt === null) state.startedAt = performance.now() - state.elapsed;
-  const next = step(state.maze, state.player.x, state.player.y, dir);
-  if (!next.moved) { sfx.bump(); return; }
-  state.player = { x: next.x, y: next.y };
-  state.moves++;
-  sfx.step();
-  markVisited();
-  updateHud();
-  draw();
+function formatTime(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
 }
 
-function win() {
-  state.won = true;
-  stopAuto();
-  sfx.win();
-  const better = !state.best || state.elapsed < state.best.ms;
-  if (better) {
-    state.best = { ms: state.elapsed, moves: state.moves };
-    saveBest();
+function runShot(name) {
+  const difficulty = difficultyById(diffParam);
+  const maze = createMaze(difficulty.cols, difficulty.rows, seed);
+  const scene = stageShot(name, maze, SHOT_NOW_MS);
+  clockEl.textContent = formatTime(scene.elapsedMs);
+  movesEl.textContent = String(scene.game.moves);
+  exploredEl.textContent = `${Math.floor(exploredPercent(scene.game))}%`;
+  embersEl.textContent = `${scene.game.collected.size}/${scene.game.maze.embers.length}`;
+  const best = readBest(difficulty.id);
+  bestEl.textContent = best === null ? '--:--' : formatTime(best);
+  if (scene.screen === 'win') showWin(scene.game, scene.elapsedMs);
+  let painted = 0;
+  function paint() {
+    renderer.draw({ game: scene.game, screen: scene.screen, nowMs: SHOT_NOW_MS, path: [] });
+    painted += 1;
+    if (painted < 2) requestAnimationFrame(paint);
+    else window.__shotReady = true;
   }
-  $('win-time').textContent = fmt(state.elapsed);
-  $('win-moves').textContent = String(state.moves);
-  $('win-explore').textContent = exploredPct() + '%';
-  $('win-embers').textContent = state.embersGot + ' / ' + state.embers.length;
-  const stars = state.embersGot === state.embers.length ? '★★★' : state.embersGot === 2 ? '★★☆' : state.embersGot === 1 ? '★☆☆' : '☆☆☆';
-  $('win-stars').textContent = stars + (better ? ' · New best!' : '');
-  $('win').hidden = false;
-  updateHud();
-  draw();
+  requestAnimationFrame(paint);
 }
 
-// Click-to-move: BFS to the clicked cell, then walk it step by step.
-function clickToMove(cx, cy) {
-  if (state.won) return;
-  const path = solve(state.maze, state.player.x, state.player.y, cx, cy);
-  if (!path || !path.length) return;
-  state.autoPath = path;
-  stopAuto();
-  state.autoTimer = setInterval(() => {
-    if (!state.autoPath.length || state.won) { stopAuto(); return; }
-    move(state.autoPath.shift());
-  }, 110);
-}
-function stopAuto() {
-  if (state.autoTimer) { clearInterval(state.autoTimer); state.autoTimer = null; }
+function showWin(game, elapsed) {
+  document.getElementById('win-time').textContent = formatTime(elapsed);
+  document.getElementById('win-moves').textContent = String(game.moves);
+  document.getElementById('win-explored').textContent = `${Math.floor(exploredPercent(game))}%`;
+  document.getElementById('win-embers').textContent = `${game.collected.size}/${game.maze.embers.length}`;
+  const stars = starsFor(game);
+  document.getElementById('win-stars').textContent = '★'.repeat(stars) + '☆'.repeat(3 - stars);
+  winCard.hidden = false;
 }
 
-function boardCell(ev) {
-  const rect = board.getBoundingClientRect();
-  const scaleX = board.width / rect.width, scaleY = board.height / rect.height;
-  const mx = (ev.clientX - rect.left) * scaleX, my = (ev.clientY - rect.top) * scaleY;
-  const cell = Math.min(board.width / state.maze.cols, board.height / state.maze.rows);
-  const ox = (board.width - cell * state.maze.cols) / 2;
-  const oy = (board.height - cell * state.maze.rows) / 2;
-  const x = Math.floor((mx - ox) / cell), y = Math.floor((my - oy) / cell);
-  if (x < 0 || x >= state.maze.cols || y < 0 || y >= state.maze.rows) return null;
-  return { x, y };
-}
+function runGame() {
+  let difficulty = difficultyById(diffParam);
+  let game = createGame(createMaze(difficulty.cols, difficulty.rows, seed));
+  let screen = 'title';
+  let path = [];
+  let lastWalk = 0;
+  let best = readBest(difficulty.id);
 
-function draw() {
-  drawBoard(bctx, board.width, board.height, state);
-  drawMinimap(mctx, mini.width, mini.height, state);
-}
-
-function resize() {
-  const box = $('stage').getBoundingClientRect();
-  const size = Math.max(320, Math.min(box.width, box.height));
-  board.width = size; board.height = size;
-  draw();
-}
-
-// ---- input ----
-const KEYMAP = {
-  ArrowUp: 0, KeyW: 0, ArrowRight: 1, KeyD: 1,
-  ArrowDown: 2, KeyS: 2, ArrowLeft: 3, KeyA: 3,
-};
-document.addEventListener('keydown', (ev) => {
-  if (ev.code in KEYMAP) {
-    ev.preventDefault();
-    stopAuto();
-    move(KEYMAP[ev.code]);
-  } else if (ev.code === 'KeyR') newMaze();
-  else if (ev.code === 'KeyN') newMaze();
-});
-board.addEventListener('click', (ev) => {
-  const cell = boardCell(ev);
-  if (!cell) return;
-  // Clicking next to the player steps there at once; further away walks the path.
-  const dx = cell.x - state.player.x, dy = cell.y - state.player.y;
-  if (Math.abs(dx) + Math.abs(dy) === 1) {
-    const d = DIRS.findIndex((v) => v.dx === dx && v.dy === dy);
-    stopAuto();
-    move(d);
-  } else {
-    clickToMove(cell.x, cell.y);
+  function announce(message) {
+    status.textContent = message;
   }
-});
-document.querySelectorAll('#pad button').forEach((b) => {
-  b.addEventListener('click', () => {
-    stopAuto();
-    move(Number(b.dataset.dir));
+
+  function refreshHeader(nowMs) {
+    clockEl.textContent = formatTime(elapsedMs(game, nowMs));
+    movesEl.textContent = String(game.moves);
+    exploredEl.textContent = `${Math.floor(exploredPercent(game))}%`;
+    embersEl.textContent = `${game.collected.size}/${game.maze.embers.length}`;
+    bestEl.textContent = best === null ? '--:--' : formatTime(best);
+  }
+
+  function newMaze(newSeed) {
+    const mazeSeed = newSeed ?? seedFrom(`${Date.now()}-${Math.random()}`);
+    game = createGame(createMaze(difficulty.cols, difficulty.rows, mazeSeed));
+    path = [];
+    screen = 'play';
+    titleCard.hidden = true;
+    winCard.hidden = true;
+    refreshHeader(performance.now());
+    announce(`New ${difficulty.label} maze. Find the green gate.`);
+  }
+
+  function replayMaze() {
+    game = createGame(createMaze(difficulty.cols, difficulty.rows, game.maze.seed));
+    path = [];
+    screen = 'play';
+    titleCard.hidden = true;
+    winCard.hidden = true;
+    refreshHeader(performance.now());
+    announce(`Replaying seed ${game.maze.seed}. Same maze, fresh run.`);
+  }
+
+  function setDifficulty(id) {
+    difficulty = difficultyById(id);
+    best = readBest(difficulty.id);
+    document.querySelectorAll('[data-diff]').forEach((button) => {
+      button.classList.toggle('active', button.dataset.diff === difficulty.id);
+    });
+    newMaze();
+  }
+
+  function endRun(nowMs) {
+    screen = 'win';
+    const elapsed = elapsedMs(game, nowMs);
+    if (best === null || elapsed < best) {
+      best = elapsed;
+      saveBest(difficulty.id, elapsed);
+    }
+    audio.win();
+    showWin(game, elapsed);
+    announce(`You escaped in ${formatTime(elapsed)} with ${game.moves} moves and ${game.collected.size} embers.`);
+  }
+
+  function doStep(dx, dy, nowMs) {
+    if (screen !== 'play') return;
+    audio.unlock();
+    path = [];
+    const event = step(game, dx, dy, nowMs);
+    if (event & EVENT_BUMP) {
+      audio.bump();
+      return;
+    }
+    audio.step();
+    if (event & EVENT_EMBER) {
+      audio.ember();
+      announce(`Ember ${game.collected.size} of ${game.maze.embers.length}.`);
+    }
+    if (event & EVENT_WIN) endRun(nowMs);
+    refreshHeader(nowMs);
+  }
+
+  const input = createInput(canvas, {
+    game: () => game,
+    cellAt: (x, y) => {
+      const cell = renderer.cellAt(x, y);
+      if (!cell) return null;
+      const maze = game.maze;
+      if (cell.x < 0 || cell.y < 0 || cell.x >= maze.cols || cell.y >= maze.rows) return null;
+      return cell;
+    },
+    onStep: (dx, dy) => doStep(dx, dy, performance.now()),
+    onPath: (cells) => {
+      if (screen === 'play') {
+        path = cells;
+        lastWalk = performance.now();
+      }
+    },
+    onAction: (action) => {
+      audio.unlock();
+      if (action & ACTION_CONFIRM && screen === 'title') newMaze();
+      else if (action & ACTION_NEW) newMaze();
+      else if (action & ACTION_REPLAY) replayMaze();
+      else if (action & ACTION_MUTE) toggleMute();
+    },
   });
-});
-$('newmaze').addEventListener('click', () => newMaze());
-$('diff').addEventListener('change', (ev) => { state.diff = ev.target.value; newMaze(); });
-$('mute').addEventListener('click', () => {
-  setMuted(!isMuted());
-  $('mute').textContent = isMuted() ? '🔇 Sound off' : '🔊 Sound on';
-});
-$('win-again').addEventListener('click', () => newMaze());
-$('win-same').addEventListener('click', () => newMaze(state.seed));
-window.addEventListener('resize', resize);
+  void input;
 
-// ---- clock & pulse ----
-setInterval(() => {
-  state.pulse = (state.pulse + 0.008) % 1;
-  if (state.startedAt !== null && !state.won) {
-    state.elapsed = performance.now() - state.startedAt;
-    $('time').textContent = fmt(state.elapsed);
+  function toggleMute() {
+    audio.setMuted(!audio.muted);
+    muteButton.textContent = audio.muted ? '🔇 Sound off' : '🔊 Sound on';
+    muteButton.setAttribute('aria-pressed', String(!audio.muted));
   }
-  draw();
-}, 100);
 
-// ---- deterministic screenshot staging ----
-function stageShot() {
-  if (!SHOT) return;
-  const seed = params.get('seed') ? hashSeed(params.get('seed')) : 20261212;
-  // Shortest path from the player to a cell that does NOT pass through the exit
-  // (unless the exit is the target): a detour to an ember must not win the game.
-  const safePathTo = (to) => {
-    const dirs = solve(state.maze, state.player.x, state.player.y, to.x, to.y) || [];
-    let x = state.player.x, y = state.player.y;
-    for (const d of dirs) {
-      const n = step(state.maze, x, y, d);
-      x = n.x; y = n.y;
-      if (x === state.exit.x && y === state.exit.y && !(to.x === state.exit.x && to.y === state.exit.y)) return null;
+  document.querySelectorAll('[data-diff]').forEach((button) => {
+    button.addEventListener('click', () => {
+      audio.unlock();
+      setDifficulty(button.dataset.diff);
+    });
+    button.classList.toggle('active', button.dataset.diff === difficulty.id);
+  });
+  newButton.addEventListener('click', () => newMaze());
+  replayButton.addEventListener('click', () => replayMaze());
+  muteButton.addEventListener('click', () => toggleMute());
+  startButton.addEventListener('click', () => {
+    audio.unlock();
+    newMaze();
+  });
+  againButton.addEventListener('click', () => {
+    audio.unlock();
+    newMaze();
+  });
+  titleCard.hidden = false;
+
+  document.addEventListener('visibilitychange', () => {
+    // Leaving the tab stops the auto-walk queue; the clock keeps honest time.
+    if (document.hidden) path = [];
+  });
+
+  function frame(now) {
+    requestAnimationFrame(frame);
+    if (screen === 'play' && path.length > 0 && now - lastWalk >= WALK_MS) {
+      const next = path.shift();
+      doStep(next.x - game.x, next.y - game.y, now);
+      lastWalk = now;
     }
-    return dirs;
-  };
-  const walkPath = (dirs) => {
-    for (const d of dirs) {
-      const next = step(state.maze, state.player.x, state.player.y, d);
-      if (!next.moved) break;
-      state.player = { x: next.x, y: next.y };
-      state.moves++;
-      markVisited();
-      if (state.won) break;
-    }
-  };
-  if (SHOT === 'start') {
-    newMaze(seed);
-  } else if (SHOT === 'play') {
-    newMaze(seed);
-    // Walk part of the solution path, then detour to collect one ember in full:
-    // a mid-run board with a lit trail, one ember found, clock running.
-    const path = solve(state.maze, 0, 0, state.exit.x, state.exit.y);
-    const walk = Math.floor(path.length * 0.55);
-    state.startedAt = performance.now() - 47000;
-    state.elapsed = 47000;
-    walkPath(path.slice(0, walk));
-    if (!state.won) {
-      const ember = state.embers.find((e) => !e.taken && safePathTo(e));
-      if (ember) walkPath(safePathTo(ember));
-    }
-    state.startedAt = performance.now() - state.elapsed;
-    updateHud();
-  } else if (SHOT === 'end') {
-    newMaze(seed);
-    // Win by way of one ember: start -> a safe ember -> exit, so the win card
-    // shows a star earned and a trail on the map.
-    state.startedAt = performance.now() - 97000;
-    state.elapsed = 97000;
-    const ember = state.embers.find((e) => safePathTo(e));
-    if (ember) walkPath(safePathTo(ember));
-    if (!state.won) walkPath(solve(state.maze, state.player.x, state.player.y, state.exit.x, state.exit.y) || []);
-    updateHud();
+    renderer.draw({ game, screen, nowMs: now, path });
+    refreshHeader(now);
   }
-  draw();
+
+  announce('Lumen Maze. Pick a difficulty and press Start, then find the green gate.');
+  refreshHeader(performance.now());
+  requestAnimationFrame(frame);
 }
 
-// ---- boot ----
-newMaze(params.get('seed') ? hashSeed(params.get('seed')) : undefined);
-resize();
-stageShot();
+if (shot) runShot(shot);
+else runGame();

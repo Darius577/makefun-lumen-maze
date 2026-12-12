@@ -1,12 +1,10 @@
-// Lumen Maze — entry program for make.fun "Make the best maze game"
-// (best-maze-game-20261212-1200). Node 22, standard library only. The game is this
-// directory's game/ folder: plain static files a desktop browser loads offline
-// (game/index.html and its ES modules, no library, no network request). This program
-// copies game/ and screenshots/ from beside this file to /output and writes
-// /output/dossier.json, the summary the judge reads, with the vendored make.fun
-// library (vendor/makefun-game.ts). Screenshots live in screenshots/ (the first by
-// name is the cover); retake them with shots.mjs, which stages the game with
-// ?shot=start|play|end and renders it in headless Chrome.
+// Lumen Maze, a make.fun best-game entry (Node 22, standard library only):
+// the game is this directory's game/ folder, plain static files a desktop
+// browser loads offline (game/index.html and its ES modules, no library and
+// no network request), and the program hands it in. It copies game/ and
+// screenshots/ from beside this file to /output and writes
+// /output/dossier.json, the summary the judge reads, with the vendored
+// make.fun library.
 //
 // Serve it locally with `node serve.ts`, then open http://localhost:8080.
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:

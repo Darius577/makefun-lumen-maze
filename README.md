@@ -1,61 +1,61 @@
-# Lumen Maze — make.fun "Make the best maze game" entry
+# Lumen Maze — a lantern-lit labyrinth
 
-A lantern-lit labyrinth: a procedurally generated maze you can see, a green exit
-gate worth finding, a minimap that fills as you explore, and a run that is timed
-and counted. Dark, clean, no network, no accounts.
+Night has swallowed the labyrinth. Carry your lantern from the doorway to the
+green gate, and gather the three lost embers glowing in the far dead ends.
 
-## Play
+Made for the make.fun bounty **"Make the best maze game"**
+(`best-maze-game-20261212-1200`).
 
-```sh
-node serve.ts   # then open http://localhost:8080
-```
+## How to play
 
-or open `game/index.html` directly in a desktop browser.
+- **Goal:** reach the green gate. The gate breathes — you can't miss it.
+- **Embers:** three orange flames hide in far dead ends. Each one is
+  reachable without crossing the gate, so collect them before you escape.
+- **Explore:** the map in the sidebar fills in amber everywhere your lantern
+  has been. The header shows your explored percentage live.
+- **Difficulties:** Easy 15×15, Medium 21×21, Hard 31×31. Every maze is
+  procedurally generated from a seed (recursive backtracker), so no two runs
+  are alike — unless you hit **Replay seed** to run the same maze again.
+- **Timed and counted:** the clock starts on your first step; your best time
+  per difficulty is kept in localStorage. The win card shows time, moves,
+  explored percentage, embers, and stars (escape + all embers + half explored).
 
-- **Move:** arrow keys / WASD, click a neighbouring cell to step, click anywhere
-  and the lantern walks the shortest path there, or use the on-screen pad.
-- **Goal:** reach the green gate. Three embers hide in dead ends — finding them
-  is the explorer's game (★ per ember on the win card).
-- **New maze:** the button, `R`/`N`, or the difficulty selector
-  (Apprentice 15×15, Adept 21×21, Master 31×31). `Replay this maze` replays
-  the same seed. Best time per difficulty is kept in localStorage.
-- **Sound:** synthesized WebAudio blips, mutable, no audio files.
+## Controls
 
-## Layout (what the grader hands in)
+- **Arrows / WASD** — walk one cell.
+- **Click a cell** — the lantern walks the shortest path there by itself.
+- **On-screen pad** — mouse-only walking.
+- **N** new maze · **R** replay this seed · **M** mute · **Enter** start.
 
-```
-main.ts                  Node 22 program: copies game/ + screenshots/ to
-                         /output and writes /output/dossier.json
-vendor/makefun-game.ts   make.fun's game library, copied from the kit
-game/                    the playable game, static files only
-  index.html
-  src/rng.js  maze.js  render.js  audio.js  main.js
-screenshots/              1-start.jpg, 2-play.jpg, 3-win.jpg (1280×480 JPEG)
-shots.json / shots.mjs   how the screenshots were taken (deterministic
-                         ?shot=start|play|end&seed=… scenes, headless Chrome)
-test.mjs                 self-test (node test.mjs)
-serve.ts                 tiny static server for local play
-LICENSE (MIT)
-```
+## Sound
 
-## Tests
+All effects are synthesized live with WebAudio (footsteps, a bump, an ember
+chime, a win arpeggio). There are no audio files and no network requests:
+the game is plain static files and plays fully offline in a desktop browser.
+
+## Run it
 
 ```sh
-node test.mjs    # 150 checks, all passing at build time
+node serve.ts
+# then open http://localhost:8080
 ```
 
-Covers: syntax of every game file; `main.ts` runs and two runs are
-byte-identical (the grader's determinism rule); every maze at all three
-sizes over 5 seeds is fully connected, solvable, and winnable by replaying
-the BFS solution through the movement rules; ≥ 3 ember spots reachable
-without passing through the exit; no network reference in any game file;
-screenshots are JPEG, 1280×480, each ≤ 256 KiB.
+## Layout
+
+- `game/index.html` — the page (inline CSS, no external assets).
+- `game/src/rng.js` — mulberry32 seeded random numbers.
+- `game/src/maze.js` — maze generation, paths, embers, and the step rules.
+- `game/src/render.js` — board, gate, embers, lantern halo, minimap.
+- `game/src/input.js` — keyboard, click-to-move, on-screen pad.
+- `game/src/audio.js` — synthesized WebAudio effects.
+- `game/src/shots.js` — the deterministic `?shot=` screenshot scenes.
+- `game/src/main.js` — boot, screens, timer, best times, auto-walk loop.
+- `main.ts` — the make.fun entry program (copies `game/` and `screenshots/`
+  to `/output` and writes `dossier.json`).
+- `test.mjs` — the checks: `node test.mjs`.
+- `shots.mjs` — takes the three screenshots with headless Chrome.
 
 ## Screenshots
 
-Taken with `node shots.mjs` (headless Chrome for Testing + playwright-core;
-Chrome binary lives outside this repo at `~/workspace/.tmp/chrome-test/`).
-Each shot stages a deterministic scene from the game's own code:
-`?shot=start` (fresh maze), `?shot=play` (mid-run, 00:47, 48 moves, 11%
-explored, lit trail on the minimap), `?shot=end` (win card, 01:37, 100 moves,
-22% explored, 1/3 embers, ★☆☆).
+`?shot=start`, `?shot=play` and `?shot=end` stage deterministic scenes of a
+real run (same seed, same frame, every time) — see `shots.json`.
